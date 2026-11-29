@@ -1,79 +1,135 @@
-import os
 import base64
+import importlib
 import math
+import os
+import re
+import sys
 import threading
 import time
 from collections import Counter
+from datetime import timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ANALYTICS_DIR = PROJECT_ROOT / "analytics"
+sys.path.insert(0, str(ANALYTICS_DIR))
+
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from argon2.low_level import Type
 from advice import bp as advice_bp
 import database
-from auth import auth_bp
-from analytics_bridge import EXTRA_FIELDS, analyse_latest_bracelet
-from flask import Flask, request, jsonify, send_file, redirect
+import cv2
+import numpy as np
+from flask import Flask, request, jsonify, send_file, redirect, g, session
+from analytics_bridge import HISTORY_RANGES, latest_bracelet_history
 
-# Face analysis needs large extra packages (OpenCV, DeepFace). If they are
-# missing, the rest of MoodPulse still runs and the camera answers clearly.
-try:
-    import cv2
-    import numpy as np
-    from deepface import DeepFace
-    FACE_ANALYSIS = True
-except Exception as e:
-    print(f"Face analysis is switched off ({type(e).__name__}: {e}).", flush=True)
-    FACE_ANALYSIS = False
+DeepFace = None
 
-# The website: backend/static if it exists (as on the server), otherwise the
-# frontend/ folder next to backend/ (when running from the repository).
-STATIC = Path(__file__).resolve().parent / "static"
-if not STATIC.is_dir():
-    STATIC = Path(__file__).resolve().parent.parent / "frontend"
 
-# Load environment variables before configuring Flask.
-database._read_env_file()
+def load_deepface():
+    global DeepFace
+    if DeepFace is None:
+        DeepFace = importlib.import_module("deepface.DeepFace")
+    return DeepFace
 
-app = Flask(__name__, static_folder=str(STATIC), static_url_path="")
-app.config["SECRET_KEY"] = os.environ["FLASK_SECRET_KEY"]
-app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = False  # Local HTTP development only
-try:
-    from flask_cors import CORS
-    CORS(app, resources={r"/*": {"origins": "*"}})
-except ImportError:
-    pass  # only needed when the website is served from another address
+
+FRONTEND_DIR = PROJECT_ROOT / "frontend"
+
+app = Flask(
+    __name__,
+    static_folder=str(FRONTEND_DIR),
+    static_url_path=""
+)
+app.config.update(
+    SECRET_KEY=database.key_vault_secret(),
+    SESSION_COOKIE_NAME="moodpulse_session",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get(
+        "SESSION_COOKIE_SECURE", "false"
+    ).lower() in {"1", "true", "yes"},
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+)
 app.register_blueprint(advice_bp)
-app.register_blueprint(auth_bp)
 
-session_logs = []
-sensor_session_active = False
-MAX_SENSOR_READINGS = 20000
+user_states = {}
 MAX_SENSOR_BATCH = 500
-# Heart rate: store everything the bracelet can send (one byte, 0-255).
-# The analytics module decides later which values are usable, so that
-# impossible readings are counted instead of silently disappearing.
-SENSOR_RANGES = {
-    "heart_rate": (0, 255),
-    "skin_conductance": (0.01, 100),
-}
-session = {
-    "active": False,
-    "started_at": None,
-    "ended_at": None,
-    "resumed_at": None,
-    "duration_seconds": 0,
-}
+SENSOR_TYPES = {"heart_rate"}
 state_lock = threading.Lock()
 model_lock = threading.Lock()
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+ALLOWED_GENDERS = {"male", "female", "rather-not-say"}
+CONSENT_NOTICE_VERSION = "2026-11-24"
+password_hasher = PasswordHasher(
+    time_cost=3,
+    memory_cost=65536,
+    parallelism=4,
+    hash_len=32,
+    salt_len=16,
+    type=Type.ID,
+)
+DUMMY_PASSWORD_HASH = password_hasher.hash("moodpulse-dummy-password")
+PUBLIC_ENDPOINTS = {
+    "login",
+    "auth_signup",
+    "auth_login",
+}
+PUBLIC_STATIC_PATHS = {"/bracelet.js"}
 
 NO_FACE = "No Face Detected"
 MULTI = "More than one person"
+
+def _user_state(user_id):
+    return user_states.setdefault(user_id, {
+        "logs": [],
+        "sensor_session_active": False,
+        "session": {
+            "active": False,
+            "started_at": None,
+            "ended_at": None,
+            "resumed_at": None,
+            "duration_seconds": 0,
+        },
+    })
+
+
+def _same_origin_request():
+    origin = request.headers.get("Origin") or request.headers.get("Referer")
+    if not origin or origin == "null":
+        return False
+    source = urlsplit(origin)
+    target = urlsplit(request.host_url)
+    return source.scheme == target.scheme and source.netloc == target.netloc
+
+
+@app.before_request
+def enforce_login_and_same_origin():
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        if not _same_origin_request():
+            return jsonify({"status": "error", "message": "Request origin was rejected."}), 403
+
+    if request.endpoint in PUBLIC_ENDPOINTS:
+        return None
+    if request.endpoint == "static" and request.path in PUBLIC_STATIC_PATHS:
+        return None
+
+    user_id = session.get("user_id")
+    if not isinstance(user_id, int):
+        if request.path.startswith("/api/"):
+            return jsonify({"status": "error", "message": "Authentication required."}), 401
+        return redirect("/login")
+
+    g.user_id = user_id
 
 
 def warm_up():
     """Load/download the models once at startup so the first real frame is fast."""
     try:
+        deepface = load_deepface()
         blank = np.zeros((480, 640, 3), dtype=np.uint8)
-        DeepFace.analyze(
+        deepface.analyze(
             img_path=blank,
             actions=["emotion"],
             detector_backend="yunet",
@@ -84,30 +140,25 @@ def warm_up():
         print(f"Warm-up failed (will retry on first request): {e}", flush=True)
 
 
-if FACE_ANALYSIS:
-    warm_up()
+warm_up()
 
 
-# Bracelet readings are stored in PostgreSQL (see database.py). If the
-# database cannot be reached, the rest of MoodPulse still works and the
-# bracelet routes explain what is wrong.
 DATABASE_ERROR = None
 try:
     database.init()
-    print("Connected to the PostgreSQL database.", flush=True)
+    print(f"Bracelet readings are stored in: {database.storage()}", flush=True)
 except Exception as e:
     DATABASE_ERROR = f"Database not available: {type(e).__name__}: {e}"
     print(DATABASE_ERROR, flush=True)
 
 
 def database_unavailable():
-    """An error answer if the database could not be reached, else None."""
     global DATABASE_ERROR
     if DATABASE_ERROR:
-        try:  # maybe PostgreSQL was started after the server: try again
+        try:
             database.init()
             DATABASE_ERROR = None
-            print("Connected to the PostgreSQL database.", flush=True)
+            print(f"Bracelet readings are stored in: {database.storage()}", flush=True)
         except Exception as e:
             DATABASE_ERROR = f"Database not available: {type(e).__name__}: {e}"
             return jsonify({"status": "error", "message": DATABASE_ERROR}), 503
@@ -115,35 +166,292 @@ def database_unavailable():
 
 
 @app.route("/")
-def index():
-    page = Path(app.root_path) / "Index.html"
-    if not page.is_file():  # running from the repository: use the website in frontend/
-        page = STATIC / "jonathan_index.html"
-    return send_file(page)
 @app.route("/login")
-def login_page():
-    page = STATIC / "Login.html"
-    return send_file(page)
+def login():
+    return send_file(FRONTEND_DIR / "Login.html")
+
+
+def _account_payload(user):
+    consent_at = user.get("data_processing_consent_at")
+    return {
+        "id": user["id"],
+        "name": user["name"],
+        "email": user["email"],
+        "age": user.get("age"),
+        "gender": user.get("gender"),
+        "height_cm": user.get("height_cm"),
+        "weight_kg": user.get("weight_kg"),
+        "data_processing_consent": {
+            "given": user.get("data_processing_consent", False),
+            "accepted_at": consent_at.isoformat() if consent_at else None,
+            "notice_version": user.get("data_processing_consent_version"),
+        },
+    }
+
+
+@app.route("/api/auth/signup", methods=["POST"])
+def auth_signup():
+    error = database_unavailable()
+    if error:
+        return error
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "message": "JSON object expected."}), 400
+    if data.get("data_processing_consent") is not True:
+        return jsonify({
+            "status": "error",
+            "message": "Consent to the data processing described above is required to create an account.",
+        }), 400
+
+    name = data.get("username")
+    email = data.get("email")
+    password = data.get("password")
+    confirmation = data.get("confirm_password")
+    gender = data.get("gender")
+    try:
+        age = int(data.get("age"))
+    except (TypeError, ValueError):
+        age = None
+
+    if not isinstance(name, str) or not 3 <= len(name.strip()) <= 100:
+        return jsonify({"status": "error", "message": "Username must be 3 to 100 characters."}), 400
+    name = name.strip()
+    if not isinstance(email, str):
+        return jsonify({"status": "error", "message": "Enter a valid email address."}), 400
+    email = email.strip().lower()
+    if len(email) > 254 or not EMAIL_PATTERN.fullmatch(email):
+        return jsonify({"status": "error", "message": "Enter a valid email address."}), 400
+    if not isinstance(password, str) or len(password) < 8:
+        return jsonify({"status": "error", "message": "Password must be at least 8 characters."}), 400
+    try:
+        password_bytes = password.encode("utf-8")
+    except UnicodeEncodeError:
+        return jsonify({"status": "error", "message": "Password contains unsupported characters."}), 400
+    if len(password_bytes) > 1024:
+        return jsonify({"status": "error", "message": "Password must be at most 1024 UTF-8 bytes."}), 400
+    if confirmation is not None and confirmation != password:
+        return jsonify({"status": "error", "message": "Passwords do not match."}), 400
+    if age is None or not 1 <= age <= 120:
+        return jsonify({"status": "error", "message": "Age must be between 1 and 120."}), 400
+    if not isinstance(gender, str) or gender not in ALLOWED_GENDERS:
+        return jsonify({"status": "error", "message": "Select a valid gender option."}), 400
+
+    profile = {}
+    for field, maximum in (("height_cm", 300), ("weight_kg", 500)):
+        value = data.get(field)
+        if value in (None, ""):
+            profile[field] = None
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = float("nan")
+        if not math.isfinite(number) or not 1 <= number <= maximum:
+            return jsonify({
+                "status": "error",
+                "message": f"{field.replace('_', ' ')} must be between 1 and {maximum}.",
+            }), 400
+        profile[field] = number
+
+    try:
+        password_hash = password_hasher.hash(password)
+    except Exception:
+        app.logger.exception("Password hashing failed.")
+        return jsonify({"status": "error", "message": "Account creation is unavailable. Try again later."}), 503
+    try:
+        user = database.create_user(
+            name,
+            email,
+            password_hash,
+            age,
+            gender,
+            profile["height_cm"],
+            profile["weight_kg"],
+            CONSENT_NOTICE_VERSION,
+        )
+    except Exception:
+        app.logger.exception("Account creation failed.")
+        return jsonify({"status": "error", "message": "Account creation is unavailable. Try again later."}), 503
+    if user is None:
+        return jsonify({"status": "error", "message": "An account with that email already exists."}), 409
+
+    session.clear()
+    session["user_id"] = user["id"]
+    session.permanent = True
+    return jsonify({"status": "success", "user": _account_payload(user)}), 201
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def auth_login():
+    error = database_unavailable()
+    if error:
+        return error
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "message": "JSON object expected."}), 400
+
+    email = data.get("email")
+    password = data.get("password")
+    if not isinstance(email, str) or not isinstance(password, str):
+        return jsonify({"status": "error", "message": "Invalid email or password."}), 401
+    email = email.strip().lower()
+    try:
+        password_bytes = password.encode("utf-8")
+    except UnicodeEncodeError:
+        return jsonify({"status": "error", "message": "Invalid email or password."}), 401
+    if len(password_bytes) > 1024:
+        return jsonify({"status": "error", "message": "Invalid email or password."}), 401
+    try:
+        user = database.user_by_email(email)
+    except Exception:
+        app.logger.exception("Account lookup failed.")
+        return jsonify({"status": "error", "message": "Login is unavailable. Try again later."}), 503
+
+    stored_hash = user["password_hash"] if user else DUMMY_PASSWORD_HASH
+    if user and not stored_hash.startswith("$argon2id$"):
+        try:
+            password_hasher.verify(DUMMY_PASSWORD_HASH, password)
+        except VerifyMismatchError:
+            pass
+        app.logger.warning("Account %s uses an unsupported password hash and needs a reset.", user["id"])
+        return jsonify({"status": "error", "message": "Invalid email or password. Reset the password to continue."}), 401
+    try:
+        password_matches = password_hasher.verify(stored_hash, password)
+    except VerifyMismatchError:
+        password_matches = False
+    except (InvalidHashError, VerificationError, ValueError, TypeError):
+        app.logger.error("Stored password hash is invalid.")
+        return jsonify({"status": "error", "message": "Login is unavailable. Contact support."}), 503
+    if not user or not password_matches:
+        return jsonify({"status": "error", "message": "Invalid email or password."}), 401
+
+    if password_hasher.check_needs_rehash(stored_hash):
+        try:
+            database.update_password_hash(user["id"], password_hasher.hash(password))
+        except Exception:
+            app.logger.exception("Could not upgrade the account password hash.")
+            return jsonify({"status": "error", "message": "Login is temporarily unavailable. Try again later."}), 503
+
+    session.clear()
+    session["user_id"] = user["id"]
+    session.permanent = True
+    return jsonify({"status": "success", "user": _account_payload(user)})
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def auth_logout():
+    session.clear()
+    return jsonify({"status": "success"})
+
+
+@app.route("/api/auth/me")
+def auth_me():
+    error = database_unavailable()
+    if error:
+        return error
+    user = database.user_by_id(g.user_id)
+    if user is None:
+        session.clear()
+        return jsonify({"status": "error", "message": "Account no longer exists."}), 401
+    return jsonify({"status": "success", "user": _account_payload(user)})
+
+
+@app.route("/api/journal", methods=["GET", "POST"])
+def journal_route():
+    error = database_unavailable()
+    if error:
+        return error
+
+    if request.method == "GET":
+        try:
+            entries = database.journal_entries(g.user_id)
+        except Exception:
+            app.logger.exception("Could not load journal entries.")
+            return jsonify({"status": "error", "message": "Could not load journal entries."}), 503
+        return jsonify({
+            "status": "success",
+            "entries": [
+                {
+                    "id": entry["id"],
+                    "note": entry["content"],
+                    "date": entry["created_at"],
+                    "demo": False,
+                }
+                for entry in entries
+            ],
+        })
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "message": "JSON object expected."}), 400
+    content = data.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return jsonify({"status": "error", "message": "Write something before saving."}), 400
+    content = content.strip()
+    if len(content) > 10000:
+        return jsonify({"status": "error", "message": "Journal entries may contain at most 10000 characters."}), 400
+    try:
+        entry = database.create_journal_entry(g.user_id, content)
+    except Exception:
+        app.logger.exception("Could not save journal entry.")
+        return jsonify({"status": "error", "message": "Could not save the journal entry."}), 503
+    return jsonify({
+        "status": "success",
+        "entry": {
+            "id": entry["id"],
+            "note": entry["content"],
+            "date": entry["created_at"],
+            "demo": False,
+        },
+    }), 201
+
+
+@app.route("/api/journal/<int:entry_id>", methods=["DELETE"])
+def delete_journal_route(entry_id):
+    error = database_unavailable()
+    if error:
+        return error
+    try:
+        deleted = database.delete_journal_entry(g.user_id, entry_id)
+    except Exception:
+        app.logger.exception("Could not delete journal entry.")
+        return jsonify({"status": "error", "message": "Could not delete the journal entry."}), 503
+    if not deleted:
+        return jsonify({"status": "error", "message": "Journal entry not found."}), 404
+    return jsonify({"status": "success"})
+
+
+@app.route("/dashboard")
+def index():
+    return send_file(FRONTEND_DIR / "Index.html")
 
 @app.route("/index.html")
 def legacy_index():
-    return redirect("/", code=301)
+    return redirect("/dashboard", code=301)
 
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "face_analysis": FACE_ANALYSIS,
-                    "database": DATABASE_ERROR is None})
+    error = database_unavailable()
+    if error:
+        return error
+    return jsonify({
+        "status": "ok",
+        "storage": database.storage(),
+        "database": DATABASE_ERROR is None,
+    })
 
 
-def session_info():
+def session_info(state):
     """Must be called with state_lock held."""
-    duration = session["duration_seconds"]
-    if session["active"] and session["resumed_at"]:
-        duration += time.time() - session["resumed_at"]
+    current = state["session"]
+    duration = current["duration_seconds"]
+    if current["active"] and current["resumed_at"]:
+        duration += time.time() - current["resumed_at"]
     return {
-        "active": session["active"],
-        "started_at": session["started_at"],
+        "active": current["active"],
+        "started_at": current["started_at"],
         "duration_seconds": int(duration),
     }
 
@@ -151,48 +459,50 @@ def session_info():
 @app.route("/continue-session", methods=["POST"])
 def continue_session():
     with state_lock:
-        already = session["active"]
+        state = _user_state(g.user_id)
+        current = state["session"]
+        already = current["active"]
         if not already:
             now = time.time()
-            if session["started_at"] is None:
-                session_logs.clear()
-                session["started_at"] = now
-                session["duration_seconds"] = 0
-            session["active"] = True
-            session["ended_at"] = None
-            session["resumed_at"] = now
-        info = session_info()
+            if current["started_at"] is None:
+                state["logs"].clear()
+                current["started_at"] = now
+                current["duration_seconds"] = 0
+            current["active"] = True
+            current["ended_at"] = None
+            current["resumed_at"] = now
+        info = session_info(state)
     return jsonify({"status": "success", "already_active": already, **info})
 
 
 @app.route("/stop-session", methods=["POST"])
 def stop_session():
     with state_lock:
-        if session["active"]:
+        state = _user_state(g.user_id)
+        current = state["session"]
+        if current["active"]:
             now = time.time()
-            if session["resumed_at"] is not None:
-                session["duration_seconds"] += now - session["resumed_at"]
-            session["active"] = False
-            session["ended_at"] = now
-            session["resumed_at"] = None
-        info = session_info()
+            if current["resumed_at"] is not None:
+                current["duration_seconds"] += now - current["resumed_at"]
+            current["active"] = False
+            current["ended_at"] = now
+            current["resumed_at"] = None
+        info = session_info(state)
     return jsonify({"status": "success", **info})
 
 
 @app.route("/session-status", methods=["GET"])
 def session_status():
     with state_lock:
-        info = session_info()
+        info = session_info(_user_state(g.user_id))
     return jsonify({"status": "success", **info})
 
 
 @app.route("/api/sensor-session", methods=["GET", "POST"])
 def sensor_session_route():
-    global sensor_session_active
-
     if request.method == "GET":
         with state_lock:
-            active = sensor_session_active
+            active = _user_state(g.user_id)["sensor_session_active"]
         return jsonify({"status": "success", "active": active})
 
     data = request.get_json(silent=True)
@@ -200,8 +510,10 @@ def sensor_session_route():
         return jsonify({"status": "error", "message": "'active' must be a boolean"}), 400
 
     with state_lock:
-        sensor_session_active = data["active"]
-    return jsonify({"status": "success", "active": sensor_session_active})
+        state = _user_state(g.user_id)
+        state["sensor_session_active"] = data["active"]
+        active = state["sensor_session_active"]
+    return jsonify({"status": "success", "active": active})
 
 
 @app.route("/api/sensors", methods=["GET", "POST"])
@@ -211,11 +523,25 @@ def sensor_readings_route():
         return error
 
     if request.method == "GET":
-        readings = database.recent_readings(hours=24, limit=MAX_SENSOR_READINGS)
+        raw_minutes = request.args.get("minutes")
+        if raw_minutes is None:
+            hours = 24
+        else:
+            try:
+                minutes = int(raw_minutes)
+            except ValueError:
+                minutes = None
+            if minutes not in HISTORY_RANGES:
+                return jsonify({
+                    "status": "error",
+                    "message": f"minutes must be one of {list(HISTORY_RANGES)}",
+                }), 400
+            hours = minutes / 60
+        readings = database.recent_readings(g.user_id, hours=hours)
         return jsonify({"status": "success", "readings": readings})
 
     with state_lock:
-        if not sensor_session_active:
+        if not _user_state(g.user_id)["sensor_session_active"]:
             return jsonify({"status": "inactive", "message": "Bracelet readings are not active"}), 409
 
     data = request.get_json(silent=True)
@@ -234,7 +560,7 @@ def sensor_readings_route():
             return jsonify({"status": "error", "message": f"Reading {index} must be an object"}), 400
 
         kind = reading.get("type")
-        if not isinstance(kind, str) or kind not in SENSOR_RANGES:
+        if not isinstance(kind, str) or kind not in SENSOR_TYPES:
             return jsonify({"status": "error", "message": f"Reading {index} has an unsupported sensor type"}), 400
 
         try:
@@ -245,53 +571,98 @@ def sensor_readings_route():
         if not math.isfinite(value) or not math.isfinite(timestamp):
             return jsonify({"status": "error", "message": f"Reading {index} values must be finite numbers"}), 400
 
-        low, high = SENSOR_RANGES[kind]
-        if not low <= value <= high:
-            return jsonify({"status": "error", "message": f"Reading {index} value is outside the allowed range for {kind}"}), 400
-        entry = {"type": kind, "value": value, "ts": timestamp}
-        # Keep what the bracelet sent along (counter, device, test flag,
-        # error flag, battery): the analytics checks need it.
-        for field in EXTRA_FIELDS:
-            extra = reading.get(field)
-            if isinstance(extra, (int, float)) and not isinstance(extra, bool) \
-                    and math.isfinite(extra) and 0 <= extra < 2 ** 32:
-                entry[field] = int(extra)
-        accepted.append(entry)
+        accepted_reading = {"type": kind, "value": value, "ts": timestamp}
+        metadata_ranges = {
+            "device_id": (0, 0xFFFF),
+            "sequence": (0, 0xFFFFFFFF),
+            "uptime_ms": (0, 0xFFFFFFFF),
+            "battery": (0, 100), 
+            "flags": (0, 0xFF),
+        }
+        for field, (minimum, maximum) in metadata_ranges.items():
+            if field not in reading:
+                continue
+            metadata_value = reading[field]
+            if (
+                isinstance(metadata_value, bool)
+                or not isinstance(metadata_value, int)
+                or not minimum <= metadata_value <= maximum
+            ):
+                return jsonify({"status": "error", "message": f"Reading {index} has invalid {field} metadata"}), 400
+            accepted_reading[field] = metadata_value
+        if "buffered" in reading:
+            if not isinstance(reading["buffered"], bool):
+                return jsonify({"status": "error", "message": f"Reading {index} has invalid buffered metadata"}), 400
+            accepted_reading["buffered"] = reading["buffered"]
+        accepted.append(accepted_reading)
 
     with state_lock:
-        if not sensor_session_active:
+        if not _user_state(g.user_id)["sensor_session_active"]:
             return jsonify({"status": "inactive", "message": "Bracelet readings are not active"}), 409
-    total = database.add_readings(accepted)
+    try:
+        total = database.add_readings(g.user_id, accepted)
+    except Exception as e:
+        return jsonify({"status": "error", "message": f"Could not store the readings: {e}"}), 503
     return jsonify({"status": "success", "accepted": len(accepted), "total": total}), 201
 
 
 @app.route("/api/heart-summary", methods=["GET"])
 def heart_summary_route():
-    """
-    The analytics results for the bracelet that sent the latest reading:
-    a summary of the last 24 hours and the averages per minute of the last hour.
-    The per-minute results are also stored in the database.
-    """
     error = database_unavailable()
     if error:
         return error
-    summary, per_minute = analyse_latest_bracelet(hours=24, recent_minutes=60)
+    history = latest_bracelet_history(g.user_id, 1440)
+    summary = dict(history["summary"])
+    summary["device_id"] = history["device_id"]
     with state_lock:
-        active = sensor_session_active
-    return jsonify({"status": "success", "active": active,
-                    "summary": summary, "per_minute": per_minute})
+        active = _user_state(g.user_id)["sensor_session_active"]
+    return jsonify({
+        "status": "success",
+        "active": active,
+        "summary": summary,
+        "per_minute": history["per_minute"][-60:],
+    })
+
+
+@app.route("/api/heart-history", methods=["GET"])
+def heart_history_route():
+    error = database_unavailable()
+    if error:
+        return error
+    raw_minutes = request.args.get("minutes")
+    try:
+        minutes = int(raw_minutes) if raw_minutes is not None else 15
+    except ValueError:
+        return jsonify({
+            "status": "error",
+            "message": f"minutes must be one of {list(HISTORY_RANGES)}",
+        }), 400
+    if minutes not in HISTORY_RANGES:
+        return jsonify({
+            "status": "error",
+            "message": f"minutes must be one of {list(HISTORY_RANGES)}",
+        }), 400
+    return jsonify({
+        "status": "success",
+        **latest_bracelet_history(g.user_id, minutes),
+    })
 
 
 @app.route("/analyze-emotion", methods=["POST"])
 def analyze_emotion():
-    if not FACE_ANALYSIS:
-        return jsonify({"status": "error",
-                        "message": "Face analysis is not installed on this server"}), 503
-
     with state_lock:
-        active = session["active"]
+        active = _user_state(g.user_id)["session"]["active"]
     if not active:
         return jsonify({"status": "inactive", "message": "No active session"}), 409
+
+    try:
+        deepface = load_deepface()
+    except (ImportError, OSError) as e:
+        print(f"DeepFace unavailable: {e}", flush=True)
+        return jsonify({
+            "status": "error",
+            "message": "Emotion analysis is unavailable because DeepFace could not be loaded.",
+        }), 503
 
     try:
         data = request.get_json(silent=True)
@@ -310,7 +681,7 @@ def analyze_emotion():
             return jsonify({"status": "error", "message": "Failed to decode frame image"}), 400
 
         with model_lock:
-            predictions = DeepFace.analyze(
+            predictions = deepface.analyze(
                 img_path=frame,
                 actions=["emotion"],
                 detector_backend="yunet",
@@ -339,8 +710,12 @@ def analyze_emotion():
 
         if current_status not in (NO_FACE, MULTI):
             with state_lock:
-                if session["active"]:
-                    session_logs.append({"timestamp": time.time(), "emotion": current_status})
+                state = _user_state(g.user_id)
+                if state["session"]["active"]:
+                    state["logs"].append({
+                        "timestamp": time.time(),
+                        "emotion": current_status,
+                    })
 
         print(f"Status: {current_status}", flush=True)
         return jsonify({"status": "success", "emotion": current_status})
@@ -352,37 +727,65 @@ def analyze_emotion():
 
 @app.route("/emotion-summary", methods=["GET"])
 def get_summary():
+    raw_minutes = request.args.get("minutes")
+    if raw_minutes is not None:
+        try:
+            minutes = int(raw_minutes)
+        except ValueError:
+            minutes = None
+        if minutes not in HISTORY_RANGES:
+            return jsonify({
+                "status": "error",
+                "message": f"minutes must be one of {list(HISTORY_RANGES)}",
+            }), 400
+        cutoff = time.time() - minutes * 60
+    else:
+        cutoff = None
+
     with state_lock:
-        emotions = [log["emotion"] for log in session_logs]
-        info = session_info()
+        state = _user_state(g.user_id)
+        emotions = [
+            log["emotion"] for log in state["logs"]
+            if cutoff is None or log["timestamp"] >= cutoff
+        ]
+        info = session_info(state)
 
     if not emotions:
         return jsonify({"status": "success", "summary": {}, "total_records": 0, **info})
 
-    dominant_emotion = Counter(emotions).most_common(1)[0][0]
+    dominant_label = Counter(emotions).most_common(1)[0][0]
     total = len(emotions)
     counts = Counter(emotions)
     percentages = {e: round(c / total * 100, 1) for e, c in counts.items()}
-    return jsonify({"status": "success", "summary": percentages, "total_records": total, "dominant_emotion": dominant_emotion, **info})
+    return jsonify({
+        "status": "success",
+        "summary": percentages,
+        "total_records": total,
+        "dominant_label": dominant_label,
+        **info,
+    })
 
 
 @app.route("/reset-session", methods=["POST"])
 def reset_session():
+    error = database_unavailable()
+    if error:
+        return error
+    database.clear(g.user_id)
     with state_lock:
-        session_logs.clear()
-    if DATABASE_ERROR is None:
-        database.clear()
-    with state_lock:
-        if session["active"]:
+        state = _user_state(g.user_id)
+        current = state["session"]
+        state["logs"].clear()
+        if current["active"]:
             now = time.time()
-            session["started_at"] = now
-            session["resumed_at"] = now
-            session["duration_seconds"] = 0
+            current["started_at"] = now
+            current["resumed_at"] = now
+            current["duration_seconds"] = 0
         else:
-            session["started_at"] = None
-            session["ended_at"] = None
-            session["resumed_at"] = None
-            session["duration_seconds"] = 0
+            current["started_at"] = None
+            current["ended_at"] = None
+            current["resumed_at"] = None
+            current["duration_seconds"] = 0
     return jsonify({"status": "success", "message": "Session history cleared"})
 
 
