@@ -2,6 +2,7 @@ import os
 import threading
 import time
 from urllib.parse import quote
+from encryption import encrypt_journal, decrypt_journal
 
 try:
     import psycopg
@@ -130,20 +131,29 @@ def _read_env_file():
 
 
 def key_vault_secret(secret_name=None):
-    """Return a cached Key Vault secret using the configured Azure identity."""
+    """Retrieve the requested secret securely."""
     _read_env_file()
-    direct_secret = os.environ.get("FLASK_SECRET_KEY")
-    if direct_secret:
-        return direct_secret
+
     if secret_name is None:
+        direct_secret = os.environ.get("FLASK_SECRET_KEY")
+
+        if direct_secret:
+            return direct_secret
+
         secret_name = os.environ.get(
             "FLASK_SECRET_KEY_SECRET_NAME",
             "moodpulse-session-signing-key",
         )
+
     vault_url = os.environ.get("AZURE_KEY_VAULT_URL")
+
     if not vault_url:
-        raise RuntimeError("AZURE_KEY_VAULT_URL must be set to read Key Vault secrets.")
+        raise RuntimeError(
+            "AZURE_KEY_VAULT_URL must be set to read Key Vault secrets."
+        )
+
     cache_key = (vault_url, secret_name)
+
     with _key_vault_lock:
         if cache_key not in _key_vault_cache:
             try:
@@ -151,16 +161,25 @@ def key_vault_secret(secret_name=None):
                 from azure.keyvault.secrets import SecretClient
             except ImportError as e:
                 raise RuntimeError(
-                    "Azure Key Vault is configured, but its SDK packages are "
-                    "missing. Install azure-identity and azure-keyvault-secrets."
+                    "Azure Key Vault SDK packages are missing."
                 ) from e
 
             credential = DefaultAzureCredential()
-            client = SecretClient(vault_url=vault_url, credential=credential)
+
+            client = SecretClient(
+                vault_url=vault_url,
+                credential=credential
+            )
+
             secret_value = client.get_secret(secret_name).value
+
             if not secret_value:
-                raise RuntimeError(f"Key Vault secret '{secret_name}' has no value.")
+                raise RuntimeError(
+                    f"Key Vault secret '{secret_name}' has no value."
+                )
+
             _key_vault_cache[cache_key] = secret_value
+
         return _key_vault_cache[cache_key]
 
 
@@ -262,7 +281,8 @@ def user_by_id(user_id):
 
 
 def journal_entries(user_id, limit=300):
-    """Return one account's journal entries, newest first."""
+    """Retrieve and decrypt one account's journal entries, newest first."""
+    _read_env_file()
     if storage() == "memory":
         with _memory_journal_lock:
             rows = [
@@ -270,6 +290,8 @@ def journal_entries(user_id, limit=300):
                 if row["user_id"] == user_id
             ]
         rows.sort(key=lambda row: (row["created_at"], row["id"]), reverse=True)
+        for row in rows[:limit]:
+            row["content"] = decrypt_journal(row["content"], user_id)
         return rows[:limit]
     with connect() as db:
         rows = db.execute(
@@ -281,7 +303,7 @@ def journal_entries(user_id, limit=300):
     return [
         {
             "id": row["id"],
-            "content": row["content"],
+            "content": decrypt_journal(row["content"], user_id),
             "created_at": row["created_at"].isoformat(),
             "updated_at": row["updated_at"].isoformat(),
         }
@@ -290,14 +312,16 @@ def journal_entries(user_id, limit=300):
 
 
 def create_journal_entry(user_id, content):
-    """Create a journal entry for one account."""
+    """Encrypt and create a journal entry for one account."""
+    _read_env_file()
+    encrypted_content = encrypt_journal(content, user_id)
     if storage() == "memory":
         with _memory_journal_lock:
             global _memory_journal_next_id
             row = {
                 "id": _memory_journal_next_id,
                 "user_id": user_id,
-                "content": content,
+                "content": encrypted_content,
                 "created_at": time.time(),
                 "updated_at": time.time(),
             }
@@ -305,7 +329,7 @@ def create_journal_entry(user_id, content):
             _memory_journal_entries.append(row)
         return {
             "id": row["id"],
-            "content": row["content"],
+            "content": content,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -314,11 +338,11 @@ def create_journal_entry(user_id, content):
             "INSERT INTO public.journal_entries (user_id, content)"
             " VALUES (%s, %s)"
             " RETURNING id, content, created_at, updated_at",
-            (user_id, content),
+            (user_id, encrypted_content),
         ).fetchone()
     return {
         "id": row["id"],
-        "content": row["content"],
+        "content": content,
         "created_at": row["created_at"].isoformat(),
         "updated_at": row["updated_at"].isoformat(),
     }

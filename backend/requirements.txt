@@ -1,4 +1,10 @@
 flask
 flask-cors
-psycopg[binary]   # the library that connects Python to PostgreSQL
-pytest            # only needed to run the tests
+psycopg[binary]
+pytest
+argon2-cffi
+cryptography
+opencv-python
+numpy
+azure-identity
+azure-keyvault-secrets
