@@ -4,6 +4,7 @@ Connects Flask to the heart-rate analytics module and database.
 
 import math
 import sys
+from datetime import date
 from pathlib import Path
 
 ANALYTICS_SRC = Path(__file__).resolve().parent / "analytics" / "src"
@@ -17,8 +18,12 @@ sys.path.insert(0, str(ANALYTICS_SRC))
 
 import database  # noqa: E402
 from heart_rate_summary import (  # noqa: E402
+    TIMEZONE_NAME,
     clean_readings,
     heart_rate_history,
+    minute_medians,
+    period_bounds,
+    period_summaries,
 )
 
 EXTRA_FIELDS = database.READING_FIELDS
@@ -69,3 +74,84 @@ def latest_bracelet_history(user_id, minutes=15):
     history = heart_rate_history(readings, minutes)
     history["device_id"] = device
     return history
+
+
+# ---------- a period the user chose ----------
+
+MAX_PERIOD_HOURS = 12   # longest period a user can choose
+FETCH_BEFORE = 300      # also load readings that arrived up to 5 minutes before
+FETCH_AFTER = 600       # or 10 minutes after: a late reading can still have
+                        # been measured inside the period
+
+
+def check_period(start, end):
+    """Return start and end as numbers, or raise ValueError with a clear message."""
+    start, end = _number(start), _number(end)
+    if start is None or end is None or start <= 0:
+        raise ValueError("start and end must be times in seconds")
+    if end - start < 60:
+        raise ValueError("the period must be at least one minute long")
+    if end - start > MAX_PERIOD_HOURS * 3600:
+        raise ValueError(f"the period can be at most {MAX_PERIOD_HOURS} hours long")
+    return start, end
+
+
+def bracelet_history_between(user_id, start, end):
+    """Chart data for exactly the chosen period, like latest_bracelet_history."""
+    device = database.latest_device(user_id)
+    readings = [
+        reading
+        for reading in database.heart_readings_between(
+            user_id, start - FETCH_BEFORE, end + FETCH_AFTER)
+        if reading.get("device_id") == device
+    ]
+    history = heart_rate_history(readings, start=start, end=end)
+    history["device_id"] = device
+    return history
+
+
+# ---------- daily and weekly summaries ----------
+
+TREND_LIMITS = {"day": 14, "week": 8}   # most days / weeks in one request
+
+
+def check_trend_request(unit, last_day, count):
+    """Return (unit, date, count), or raise ValueError with a clear message."""
+    if unit not in TREND_LIMITS:
+        raise ValueError("unit must be day or week")
+    try:
+        last_day = date.fromisoformat(str(last_day))
+    except ValueError:
+        raise ValueError("end must be a date like 2026-12-03") from None
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        raise ValueError("count must be a whole number") from None
+    if not 1 <= count <= TREND_LIMITS[unit]:
+        raise ValueError(f"count must be between 1 and {TREND_LIMITS[unit]} for {unit}s")
+    return unit, last_day, count
+
+
+def heart_trends(user_id, unit, last_day, count):
+    """Daily or weekly heart-rate summaries of one account."""
+    bounds = period_bounds(unit, last_day, count)
+    readings = database.heart_readings_between(
+        user_id, bounds[0][1] - FETCH_BEFORE, bounds[-1][2] + FETCH_AFTER)
+
+    # The checks work per bracelet, so make the minute medians per bracelet
+    by_device = {}
+    for reading in readings:
+        by_device.setdefault(reading.get("device_id"), []).append(reading)
+    best = {}
+    for device_readings in by_device.values():
+        for row in minute_medians(device_readings):
+            kept = best.get(row["minute"])
+            if kept is None or row["used"] > kept["used"]:
+                best[row["minute"]] = row
+    per_minute = [best[minute] for minute in sorted(best)]
+
+    return {
+        "unit": unit,
+        "timezone": TIMEZONE_NAME,
+        "periods": period_summaries(per_minute, bounds),
+    }
