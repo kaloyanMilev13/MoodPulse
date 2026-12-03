@@ -8,7 +8,8 @@ import urllib.request
 from datetime import datetime, timezone
 from statistics import median
 from flask import Blueprint, jsonify, request
-from analytics_bridge import HISTORY_RANGES, clean_readings, heart_readings
+from analytics_bridge import HISTORY_RANGES, check_period, clean_readings, heart_readings
+from heart_rate_summary import TIMEZONE_NAME, utc_offset
 
 def load_env():
     path = os.path.join(os.path.dirname(__file__), ".env")
@@ -367,6 +368,15 @@ def generate(p):
     if not isinstance(p, dict):
         return {"status": "error", "message": "JSON object expected"}, 400
 
+    # A period chosen on the Insights page: start and end in Unix seconds
+    period = None
+    if "start" in p or "end" in p:
+        try:
+            period = check_period(p.get("start"), p.get("end"))
+        except ValueError as e:
+            return {"status": "error", "message": str(e)}, 400
+        p = {**p, "minutes": round((period[1] - period[0]) / 60)}
+
     raw_minutes = p.get("minutes", 1440)
     if isinstance(raw_minutes, bool) or not isinstance(raw_minutes, (int, str)):
         return {"status": "error", "message": f"minutes must be one of {list(HISTORY_RANGES)}"}, 400
@@ -374,19 +384,22 @@ def generate(p):
         minutes = int(raw_minutes)
     except (TypeError, ValueError):
         return {"status": "error", "message": f"minutes must be one of {list(HISTORY_RANGES)}"}, 400
-    if minutes not in HISTORY_RANGES:
+    if minutes not in HISTORY_RANGES and period is None:
         return {"status": "error", "message": f"minutes must be one of {list(HISTORY_RANGES)}"}, 400
 
     p = dict(p)
-    cutoff = time.time() - minutes * 60
+    cutoff, until = period if period else (time.time() - minutes * 60, float("inf"))
     readings = p.get("readings") if isinstance(p.get("readings"), list) else []
     p["readings"] = [
         reading for reading in readings
         if isinstance(reading, dict)
         and _num(reading.get("ts")) is not None
-        and _num(reading.get("ts")) >= cutoff
+        and cutoff <= _num(reading.get("ts")) <= until
     ]
     facts, flags, reasons = compute_facts(p)
+    if period:
+        local = lambda t: datetime.fromtimestamp(t + utc_offset(t), timezone.utc).strftime("%Y-%m-%d %H:%M")
+        facts["selected_period"] = {"from": local(period[0]), "to": local(period[1]), "timezone": TIMEZONE_NAME}
     safety_journal = p.get("safety_journal", p.get("journal"))
     safety_journal = safety_journal if isinstance(safety_journal, list) else []
     safety_journal = [entry for entry in safety_journal if isinstance(entry, str)][-5:]
@@ -446,6 +459,8 @@ def generate(p):
               "critical_flags": [],
               "minutes": minutes,
               "generated_at": now, "duration_seconds": round(time.time() - started, 1)}
+    if period:
+        result["period"] = {"start": period[0], "end": period[1]}
     if source == "llm":
         result["model"] = LLM_MODEL
     if llm_error:
