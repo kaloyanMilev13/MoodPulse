@@ -1,18 +1,17 @@
-"""
-MoodPulse heart-rate checks and summary.
-
-The analytics module decides which bracelet readings are usable and turns
-them into summaries and per-minute results.
-"""
-
+import calendar
 import struct
+import time
 from collections import Counter
+from datetime import timedelta
 from itertools import groupby
+from statistics import median
 
 MIN_BPM = 30
 MAX_BPM = 220
 STUCK_AFTER = 30
 LATE_AFTER = 5
+DUPLICATE_WINDOW = 600   # seconds in which a repeated packet counts as sent twice
+MINUTE_MIN_READINGS = 30   # usable readings a minute needs to get a value
 
 PACKET_FORMAT = "<HIIBIllBB"
 PACKET_FIELDS = (
@@ -154,17 +153,23 @@ def check_readings(items):
             "Check each bracelet separately."
         )
 
-    seen = set()
+    seen = {}
     runs = []
 
     for reading in readings:
         sequence = reading.get("sequence")
         if sequence is not None:
+            # The same packet sent twice arrives within minutes. After a restart
+            # on another day the bracelet can repeat a number and uptime, so
+            # only a repeat within DUPLICATE_WINDOW seconds is a duplicate.
             packet_id = (sequence, reading.get("uptime_ms"))
-            if packet_id in seen:
+            first_ts = seen.get(packet_id)
+            ts = reading.get("ts")
+            if packet_id in seen and (ts is None or first_ts is None
+                                      or abs(ts - first_ts) <= DUPLICATE_WINDOW):
                 reading["check"] = "duplicate"
                 continue
-            seen.add(packet_id)
+            seen[packet_id] = ts
 
             if not runs or sequence < max(runs[-1]) - 60:
                 runs.append(set())
@@ -252,72 +257,103 @@ def summarise_heart_rate(items):
     return _summarise_checked(checked, lost)
 
 
-def _averages_from_checked(checked):
+def _minutes_from_checked(checked):
+    """Group checked readings per minute of measurement time and take the median."""
     minutes = {}
     for reading in checked:
         if reading.get("measured_ts") is None:
             continue
         minute = int(reading["measured_ts"] // 60) * 60
-        row = minutes.setdefault(minute, {"values": [], "removed": 0})
+        row = minutes.setdefault(minute, {"values": [], "removed": Counter()})
         if reading["check"] == "usable":
             row["values"].append(reading["heart_bpm"])
         else:
-            row["removed"] += 1
+            row["removed"][reading["check"]] += 1
 
     result = []
     for minute in sorted(minutes):
-        values = minutes[minute]["values"]
+        values = sorted(minutes[minute]["values"])
+        enough = len(values) >= MINUTE_MIN_READINGS
         result.append({
             "minute": minute,
-            "average": round(sum(values) / len(values), 1) if values else None,
-            "min": min(values) if values else None,
-            "max": max(values) if values else None,
+            "median": round(median(values), 1) if enough else None,
+            "min": values[0] if enough else None,
+            "max": values[-1] if enough else None,
+            "p25": values[int(len(values) * 0.25)] if enough else None,
+            "p75": values[int(len(values) * 0.75) - 1] if enough else None,
             "used": len(values),
-            "removed": minutes[minute]["removed"],
+            "removed": sum(minutes[minute]["removed"].values()),
+            "removed_why": dict(minutes[minute]["removed"]),
         })
     return result
 
 
-def averages_per_minute(items):
-    """Summarise usable readings per minute of their estimated measurement time."""
+def minute_medians(items):
+    """Return one median per minute, or None when a minute has too few readings."""
     checked, _ = check_readings(items)
-    return _averages_from_checked(checked)
+    return _minutes_from_checked(checked)
 
 
-def heart_rate_history(items, minutes=15):
-    """Return a summary and chart data for the latest measurement-time window."""
+def _minute_summary(per_minute):
+    """Summarize minute medians for the Insights tiles."""
+    values = [row["median"] for row in per_minute if row["median"] is not None]
+    if not values:
+        return {"minutes_with_value": 0}
+    return {
+        "minutes_with_value": len(values),
+        "latest_minute": values[-1],
+        "minute_average": round(sum(values) / len(values), 1),
+        "minute_min": min(values),
+        "minute_max": max(values),
+    }
+
+
+def heart_rate_history(items, minutes=15, start=None, end=None):
+    """Return a summary and chart data for the latest measurement-time window.
+
+    With start and end (Unix seconds) it uses exactly that period instead of
+    the latest `minutes`: a period the user chose on the Insights page.
+    """
     checked, _ = check_readings(items)
     times = [
         reading["measured_ts"]
         for reading in checked
         if reading.get("measured_ts") is not None
     ]
-    if not times:
+    chosen = start is not None and end is not None
+    if chosen:
+        minutes = round((end - start) / 60)
+    if not times and not chosen:
         return {
             "minutes": minutes,
             "start": None,
             "end": None,
-            "summary": _summarise_checked([], 0),
+            "summary": {**_summarise_checked([], 0), **_minute_summary([])},
             "per_minute": [],
             "readings": [],
         }
 
-    end = max(times)
-    start = end - minutes * 60
+    if not chosen:
+        end = max(times)
+        start = end - minutes * 60
     window = [
         reading
         for reading in checked
         if reading.get("measured_ts") is not None
-        and reading["measured_ts"] > start
+        and start < reading["measured_ts"] <= end
     ]
     window_checked, lost = check_readings(window)
 
+    per_minute = _minutes_from_checked(window_checked)
     history = {
         "minutes": minutes,
         "start": start,
         "end": end,
-        "summary": _summarise_checked(window_checked, lost),
-        "per_minute": _averages_from_checked(window_checked),
+        "summary": {
+            **_summarise_checked(window_checked, lost),
+            **_minute_summary(per_minute),
+        },
+        "per_minute": per_minute,
         "readings": [],
     }
     if minutes <= 60:
@@ -326,8 +362,89 @@ def heart_rate_history(items, minutes=15):
                 "t": round(reading["measured_ts"], 3),
                 "bpm": reading.get("heart_bpm"),
                 "check": reading["check"],
+                "flags": reading.get("flags") or 0,
+                "late": bool(reading.get("late")),
             }
             for reading in window_checked
             if reading.get("measured_ts") is not None
         ]
     return history
+
+
+# ---------- daily and weekly summaries ----------
+#
+# Days and weeks follow the local time of the users, Europe/Amsterdam:
+# UTC+1, and UTC+2 during EU summer time (from the last Sunday of March,
+# 01:00 UTC, to the last Sunday of October, 01:00 UTC). A day runs from
+# 00:00 to 24:00 local time, so it is 23 or 25 hours long when the clocks
+# change. A week runs from Monday 00:00 to the next Monday 00:00.
+# The rule is written out here so it works the same on every computer,
+# without a time-zone database.
+
+TIMEZONE_NAME = "Europe/Amsterdam"
+
+
+def _last_sunday_utc(year, month):
+    """01:00 UTC on the last Sunday of the month, in Unix seconds."""
+    last_day = calendar.monthrange(year, month)[1]
+    weekday = calendar.weekday(year, month, last_day)   # Monday = 0, Sunday = 6
+    day = last_day - (weekday + 1) % 7
+    return calendar.timegm((year, month, day, 1, 0, 0))
+
+
+def utc_offset(ts):
+    """Seconds that Europe/Amsterdam is ahead of UTC at the moment ts."""
+    year = time.gmtime(ts).tm_year
+    summer = _last_sunday_utc(year, 3) <= ts < _last_sunday_utc(year, 10)
+    return 7200 if summer else 3600
+
+
+def local_midnight(day):
+    """The start of a local calendar day (a datetime.date) in Unix seconds."""
+    as_if_utc = calendar.timegm(day.timetuple())
+    # Local midnight is 22:00 or 23:00 UTC the evening before; the clocks
+    # never change in that hour, so the offset of two hours earlier is right.
+    return as_if_utc - utc_offset(as_if_utc - 7200)
+
+
+def period_bounds(unit, last_day, count):
+    """(first day, start, end) of `count` days or weeks up to last_day, oldest first."""
+    if unit == "day":
+        firsts = [last_day - timedelta(days=i) for i in range(count - 1, -1, -1)]
+        step = timedelta(days=1)
+    else:
+        monday = last_day - timedelta(days=last_day.weekday())
+        firsts = [monday - timedelta(weeks=i) for i in range(count - 1, -1, -1)]
+        step = timedelta(days=7)
+    return [(first, local_midnight(first), local_midnight(first + step)) for first in firsts]
+
+
+def period_summaries(per_minute, bounds):
+    """One summary per day or week, made from the minute medians.
+
+    Only minutes with a median count. A period without any is reported as
+    "no data" (median None, coverage 0), never as a heart rate of zero.
+    """
+    result = []
+    for first, start, end in bounds:
+        rows = [row for row in per_minute if start <= row["minute"] < end]
+        values = sorted(row["median"] for row in rows if row["median"] is not None)
+        period_minutes = round((end - start) / 60)
+        summary = {
+            "first_day": first.isoformat(),
+            "start": start,
+            "end": end,
+            "minutes_with_value": len(values),
+            "coverage": round(len(values) / period_minutes * 100, 1),
+            "used": sum(row["used"] for row in rows),
+            "removed": sum(row["removed"] for row in rows),
+            "median": round(median(values), 1) if values else None,
+            "lowest": values[0] if values else None,
+            "highest": values[-1] if values else None,
+            "change": None,
+        }
+        previous = result[-1]["median"] if result else None
+        if summary["median"] is not None and previous is not None:
+            summary["change"] = round(summary["median"] - previous, 1)
+        result.append(summary)
+    return result
