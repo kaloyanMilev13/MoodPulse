@@ -33,7 +33,9 @@ firmware/sdkconfig.old
 /tmp/
 /output/
 /deliverables/
-/docs/personal/
+/docs/
+Team Agreements.pdf
+/outputs/
 
 #temporary
 firmware/esp/
