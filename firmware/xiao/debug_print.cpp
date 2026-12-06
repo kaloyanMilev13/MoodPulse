@@ -29,12 +29,6 @@ void printPayload(const Payload *p, bool bleConnected, size_t bufferedPackets, u
   Serial.print(p->heart_lastBeat);
   Serial.println(F(" ms since boot"));
 
-  Serial.print(F("IR reading:      "));
-  Serial.println(p->heart_IrValue);
-
-  Serial.print(F("Red reading:     "));
-  Serial.println(p->heart_redValue);
-
   Serial.print(F("Battery:         "));
   Serial.print(p->batt_lvl);
   Serial.println(F("%"));

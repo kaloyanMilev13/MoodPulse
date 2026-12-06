@@ -12,6 +12,7 @@
 #include "config.h"
 #include "payload.h"
 #include "ring_buffer.h"
+#include "flash_queue.h"
 #include "heart_sensor.h"
 #include "power.h"
 #include "ble_service.h"
@@ -24,6 +25,23 @@ unsigned long lastTime = 0;
 Payload payload;
 HeartMeasurements heart_mes;
 MP_RingBuffer rb;
+bool flashReady = false;
+
+// Keep recent readings in the documented RAM ring. Spill its oldest reading
+// to flash before push would overwrite it. On failure retain the original
+// overwrite-oldest RAM behaviour and mark the new reading as overflowed.
+void bufferMeasurement(Payload* p) {
+  p->flags &= ~FLAG_BUFFER_OVERFLOW;
+  if (MP_rb_isFull(&rb)) {
+    if (flashReady && flashQueuePush(*MP_rb_peek(&rb))) {
+      MP_rb_drop(&rb);
+    } else {
+      p->flags |= FLAG_BUFFER_OVERFLOW;
+      Serial.println("Flash unavailable/full: oldest RAM reading lost");
+    }
+  }
+  MP_rb_push(&rb, *p);
+}
 
 //this file puts the measurements of the different modules together in the payload
 void acquireMeasurement(Payload *payload, HeartMeasurements *heart_mes) {
@@ -34,8 +52,6 @@ void acquireMeasurement(Payload *payload, HeartMeasurements *heart_mes) {
   payload->sequence++;
   payload->uptime_ms = millis();
   payload->heart_bpm = heart_mes->beatsPerMinute;
-  payload->heart_IrValue = heart_mes->irValue;
-  payload->heart_redValue = heart_mes->redValue;
   payload->heart_lastBeat = heart_mes->lastBeat;
   payload->batt_lvl = readBatteryPercentage();
 }
@@ -52,7 +68,7 @@ void pumpTx() {
   }
 
   //if the buffer is empty
-  if (MP_rb_isEmpty(&rb)) {
+  if ((!flashReady || flashQueueCount() == 0) && MP_rb_isEmpty(&rb)) {
     return;
   }
 
@@ -61,12 +77,23 @@ void pumpTx() {
     return;
   }
 
-  //index of the oldest packet
-  const Payload *pkt = MP_rb_peek(&rb);
+  // Spilled flash readings are always older than the readings still in RAM.
+  lastTx = millis();
+  Payload stored;
+  bool fromFlash = flashReady && flashQueueCount() > 0;
+  const Payload *pkt;
+  if (fromFlash) {
+    // Do not skip an unreadable flash backlog and send newer RAM data first.
+    if (!flashQueuePeek(&stored)) return;
+    pkt = &stored;
+  } else {
+    pkt = MP_rb_peek(&rb);
+  }
 
   //the packet is only removed from the buffer if the bluetooth stack accepted it, if not it stays there and we try again next time
   if (bleSend((const uint8_t*)pkt, sizeof(Payload))) {
-    MP_rb_drop(&rb);
+    if (fromFlash) flashQueueDrop();
+    else MP_rb_drop(&rb);
     sentTotal++;
   }
 
@@ -96,6 +123,14 @@ void setup() {
   unsigned long serialStart = millis();
   while (!Serial && (millis() - serialStart < 1500)) {
     delay(10);
+  }
+
+  flashReady = LittleFS.begin(FLASH_FORMAT_ON_FAIL) && flashQueueBegin();
+  if (flashReady) {
+    Serial.printf("Flash ready: %u recovered readings\n",
+                  (unsigned)flashQueueCount());
+  } else {
+    Serial.println("Flash unavailable: using RAM ring only (100 readings)");
   }
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
@@ -165,13 +200,6 @@ void loop() {
       payload.flags &= ~FLAG_LOW_BATTERY;
     }
 
-    //buffering
-    if (MP_rb_isFull(&rb)) {
-      payload.flags |= FLAG_BUFFER_OVERFLOW;
-    } else {
-      payload.flags &= ~FLAG_BUFFER_OVERFLOW;
-    }
-
     Payload p = payload;
 
     if (!bleIsConnected()) {
@@ -179,9 +207,12 @@ void loop() {
     }
 
     //push in the buffer
-    MP_rb_push(&rb, p);
+    bufferMeasurement(&p);
 
     //print p (the copy that goes in the buffer) so the flags shown are the ones that are sent
-    printPayload(&p, bleIsConnected(), rb.count, sentTotal);
+    size_t flashCount = flashReady ? flashQueueCount() : 0;
+    printPayload(&p, bleIsConnected(), rb.count + flashCount, sentTotal);
+    Serial.printf("Queue: RAM=%u, flash=%u\n",
+                  (unsigned)rb.count, (unsigned)flashCount);
   }
 }

@@ -28,5 +28,9 @@
 //true = fake bpm that goes from 40 to 180, so you can test the bluetooth and the backend without the sensor
 #define SIMULATE_SENSOR false
 
-//how many payloads the ring buffer can hold, with 1 payload per second this is 10 seconds of data while the phone is not connected
-#define RING_CAPACITY 10
+// Enable only for initial filesystem setup; disable again after a successful boot.
+// Formatting on mount failure erases existing flash readings.
+#define FLASH_FORMAT_ON_FAIL false
+
+//100 readings = 100 seconds in RAM; older readings spill into the flash queue
+#define RING_CAPACITY 100

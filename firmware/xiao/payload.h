@@ -22,12 +22,10 @@ typedef struct __attribute__((__packed__)) { //this is so that the compiler does
   uint32_t uptime_ms;      //4 bytes -> timestamp
   uint8_t  heart_bpm;      //1 byte -> bpm reading
   uint32_t heart_lastBeat; // 4 bytes -> time of the last heartbeat
-  int32_t  heart_IrValue;  //4 bytes
-  int32_t  heart_redValue; //4 bytes
   uint8_t  batt_lvl;       //1 byte -> battery percentage
   uint8_t  flags;          //1 byte
-} Payload; //25 bytes
+} Payload; //17 bytes
 
-//this stops the build if the size is not 25 bytes, so the struct cant change by accident without you noticing
-//it adds up every field: 2+4+4+1+4+4+4+1+1 = 25
-static_assert(sizeof(Payload) == 25, "Payload size changed, the backend parser needs to be updated");
+//this stops the build if the size is not 17 bytes, so the struct cant change by accident without you noticing
+//it adds up every field: 2+4+4+1+4+1+1 = 17
+static_assert(sizeof(Payload) == 17, "Payload size changed, the backend parser needs to be updated");
