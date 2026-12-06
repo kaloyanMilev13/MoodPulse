@@ -34,3 +34,12 @@
 
 //100 readings = 100 seconds in RAM; older readings spill into the flash queue
 #define RING_CAPACITY 100
+
+
+
+//heart rate filtering 
+#define POOR_CONTACT_IR_THRESHOLD 15000
+#define MIN_BEAT_MS 300   //above 200 bpm is rejected
+#define MAX_BEAT_MS 1500  //below 40 bpm is rejected
+#define BPM_MEDIAN_SIZE 5 //median of the last 5 accepted beats
+#define BPM_HOLD_MS 5000  //keep the last bpm this long if no new beat arrives
