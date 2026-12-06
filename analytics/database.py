@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS public.devices (
     device_identifier VARCHAR(255) NOT NULL UNIQUE,
     device_name VARCHAR(100),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (user_id) REFERENCES public.users(id)
+    FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE,
+    CONSTRAINT devices_id_user_id_unique UNIQUE (id, user_id)
 );
 
 CREATE TABLE IF NOT EXISTS public.journal_entries (
@@ -54,7 +55,7 @@ CREATE TABLE IF NOT EXISTS public.journal_entries (
     content TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (user_id) REFERENCES public.users(id)
+    FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS public.measurements (
@@ -67,12 +68,15 @@ CREATE TABLE IF NOT EXISTS public.measurements (
     recorded_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (device_id) REFERENCES public.devices(id),
-    FOREIGN KEY (user_id) REFERENCES public.users(id)
+    FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE,
+    CONSTRAINT measurements_device_owner_fkey
+        FOREIGN KEY (device_id, user_id)
+        REFERENCES public.devices(id, user_id)
 );
 
 CREATE TABLE IF NOT EXISTS readings (
     id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    user_id     BIGINT REFERENCES public.users(id),
+    user_id     BIGINT REFERENCES public.users(id) ON DELETE CASCADE,
     type        TEXT             NOT NULL,   -- 'heart_rate'
     value       DOUBLE PRECISION NOT NULL,   -- BPM for heart rate
     ts          DOUBLE PRECISION NOT NULL,   -- when it was received, seconds since 1970 (UTC)
@@ -88,7 +92,7 @@ CREATE TABLE IF NOT EXISTS readings (
 );
 -- databases made before the "buffered" column existed get it added
 ALTER TABLE readings ADD COLUMN IF NOT EXISTS buffered BOOLEAN;
-ALTER TABLE readings ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES public.users(id);
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES public.users(id) ON DELETE CASCADE;
 CREATE INDEX IF NOT EXISTS readings_by_device_time ON readings (device_id, ts);
 CREATE INDEX IF NOT EXISTS readings_by_time ON readings (ts);
 CREATE INDEX IF NOT EXISTS readings_by_user_device_time ON readings (user_id, device_id, ts);
@@ -278,6 +282,33 @@ def user_by_id(user_id):
             " FROM public.users WHERE id = %s",
             (user_id,),
         ).fetchone()
+
+
+def user_password_hash(user_id):
+    """Retrieve the password hash of a specific account."""
+    with connect() as db:
+        user = db.execute(
+            "SELECT password_hash FROM public.users WHERE id = %s",
+            (user_id,),
+        ).fetchone()
+
+    return user["password_hash"] if user else None
+
+
+def delete_user_account(user_id, verified_password_hash):
+    """Delete an account only if its verified password hash is unchanged."""
+    if storage() != "postgresql":
+        raise RuntimeError("PostgreSQL is required for account deletion.")
+
+    with connect() as db:
+        deleted_user = db.execute(
+            "DELETE FROM public.users "
+            "WHERE id = %s AND password_hash = %s "
+            "RETURNING id",
+            (user_id, verified_password_hash),
+        ).fetchone()
+
+    return deleted_user is not None
 
 
 def journal_entries(user_id, limit=300):
@@ -574,3 +605,18 @@ def clear(user_id):
         return
     with connect() as db:
         db.execute("DELETE FROM readings WHERE user_id = %s", (user_id,))
+
+def clear_user_memory(user_id):
+    """Remove temporary readings and journal entries for one account."""
+
+    with _memory_lock:
+        _memory_readings[:] = [
+            reading for reading in _memory_readings
+            if reading["user_id"] != user_id
+        ]
+
+    with _memory_journal_lock:
+        _memory_journal_entries[:] = [
+            entry for entry in _memory_journal_entries
+            if entry["user_id"] != user_id
+        ]

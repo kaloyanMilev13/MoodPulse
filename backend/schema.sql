@@ -11,8 +11,10 @@ CREATE TABLE IF NOT EXISTS public.users (
     password_hash TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
 -- 2. Devices Table
 -- Stores registered devices and connects them to user accounts.
+-- Devices are automatically deleted when their user account is deleted.
 
 CREATE TABLE IF NOT EXISTS public.devices (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -21,9 +23,14 @@ CREATE TABLE IF NOT EXISTS public.devices (
     device_name VARCHAR(100),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (user_id) REFERENCES public.users(id)
+        ON DELETE CASCADE,
+    CONSTRAINT devices_id_user_id_unique
+        UNIQUE (id, user_id)
 );
+
 -- 3. Journal Entries Table
 -- Stores personal journal entries linked to user accounts.
+-- Journal entries are automatically deleted when their user account is deleted.
 
 CREATE TABLE IF NOT EXISTS public.journal_entries (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -32,9 +39,13 @@ CREATE TABLE IF NOT EXISTS public.journal_entries (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (user_id) REFERENCES public.users(id)
+        ON DELETE CASCADE
 );
+
 -- 4. Measurements Table
 -- Stores sensor measurements linked to users and devices.
+-- Measurements are automatically deleted when their user account is deleted.
+-- Measurements must reference a device belonging to the same user.
 
 CREATE TABLE IF NOT EXISTS public.measurements (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -47,4 +58,8 @@ CREATE TABLE IF NOT EXISTS public.measurements (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (device_id) REFERENCES public.devices(id),
     FOREIGN KEY (user_id) REFERENCES public.users(id)
+        ON DELETE CASCADE,
+    CONSTRAINT measurements_device_owner_fkey
+        FOREIGN KEY (device_id, user_id)
+        REFERENCES public.devices(id, user_id)
 );
