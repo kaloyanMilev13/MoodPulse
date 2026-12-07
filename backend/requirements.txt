@@ -1,0 +1,10 @@
+flask
+flask-cors
+psycopg[binary]
+pytest
+argon2-cffi
+cryptography
+opencv-python
+numpy
+azure-identity
+azure-keyvault-secrets

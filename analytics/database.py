@@ -2,13 +2,7 @@ import os
 import threading
 import time
 from urllib.parse import quote
-
-from encryption import (
-    LegacyPlaintextJournal,
-    decrypt_journal,
-    encrypt_journal,
-    is_encrypted_journal,
-)
+from encryption import encrypt_journal, decrypt_journal
 
 try:
     import psycopg
@@ -51,7 +45,8 @@ CREATE TABLE IF NOT EXISTS public.devices (
     device_identifier VARCHAR(255) NOT NULL UNIQUE,
     device_name VARCHAR(100),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (user_id) REFERENCES public.users(id)
+    FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE,
+    CONSTRAINT devices_id_user_id_unique UNIQUE (id, user_id)
 );
 
 CREATE TABLE IF NOT EXISTS public.journal_entries (
@@ -60,7 +55,7 @@ CREATE TABLE IF NOT EXISTS public.journal_entries (
     content TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (user_id) REFERENCES public.users(id)
+    FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS public.measurements (
@@ -73,12 +68,15 @@ CREATE TABLE IF NOT EXISTS public.measurements (
     recorded_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (device_id) REFERENCES public.devices(id),
-    FOREIGN KEY (user_id) REFERENCES public.users(id)
+    FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE,
+    CONSTRAINT measurements_device_owner_fkey
+        FOREIGN KEY (device_id, user_id)
+        REFERENCES public.devices(id, user_id)
 );
 
 CREATE TABLE IF NOT EXISTS readings (
     id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    user_id     BIGINT REFERENCES public.users(id),
+    user_id     BIGINT REFERENCES public.users(id) ON DELETE CASCADE,
     type        TEXT             NOT NULL,   -- 'heart_rate'
     value       DOUBLE PRECISION NOT NULL,   -- BPM for heart rate
     ts          DOUBLE PRECISION NOT NULL,   -- when it was received, seconds since 1970 (UTC)
@@ -94,7 +92,7 @@ CREATE TABLE IF NOT EXISTS readings (
 );
 -- databases made before the "buffered" column existed get it added
 ALTER TABLE readings ADD COLUMN IF NOT EXISTS buffered BOOLEAN;
-ALTER TABLE readings ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES public.users(id);
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES public.users(id) ON DELETE CASCADE;
 CREATE INDEX IF NOT EXISTS readings_by_device_time ON readings (device_id, ts);
 CREATE INDEX IF NOT EXISTS readings_by_time ON readings (ts);
 CREATE INDEX IF NOT EXISTS readings_by_user_device_time ON readings (user_id, device_id, ts);
@@ -103,16 +101,18 @@ CREATE INDEX IF NOT EXISTS readings_by_user_device_time ON readings (user_id, de
 
 _key_vault_lock = threading.Lock()
 _key_vault_cache = {}
-_journal_migration_lock = threading.Lock()
-_journal_migrated_users = set()
 
 
 # ---------------------------------------------------------------------------
 # Connecting
 # ---------------------------------------------------------------------------
 def _read_env_file():
-    """Load local configuration from the .env beside this file."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    """Load local configuration from the backend .env file."""
+    project_root = os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__))
+    )
+    path = os.path.join(project_root, "backend", ".env")
+
     try:
         with open(path, encoding="utf-8") as f:
             values = {}
@@ -127,6 +127,7 @@ def _read_env_file():
         os.environ.get("AZURE_KEY_VAULT_URL")
         or values.get("AZURE_KEY_VAULT_URL")
     )
+
     for key, value in values.items():
         if key == "DATABASE_URL" and use_key_vault:
             continue
@@ -134,20 +135,29 @@ def _read_env_file():
 
 
 def key_vault_secret(secret_name=None):
-    """Return a cached Key Vault secret using the configured Azure identity."""
+    """Retrieve the requested secret securely."""
     _read_env_file()
+
     if secret_name is None:
         direct_secret = os.environ.get("FLASK_SECRET_KEY")
+
         if direct_secret:
             return direct_secret
+
         secret_name = os.environ.get(
             "FLASK_SECRET_KEY_SECRET_NAME",
             "moodpulse-session-signing-key",
         )
+
     vault_url = os.environ.get("AZURE_KEY_VAULT_URL")
+
     if not vault_url:
-        raise RuntimeError("AZURE_KEY_VAULT_URL must be set to read Key Vault secrets.")
+        raise RuntimeError(
+            "AZURE_KEY_VAULT_URL must be set to read Key Vault secrets."
+        )
+
     cache_key = (vault_url, secret_name)
+
     with _key_vault_lock:
         if cache_key not in _key_vault_cache:
             try:
@@ -155,16 +165,25 @@ def key_vault_secret(secret_name=None):
                 from azure.keyvault.secrets import SecretClient
             except ImportError as e:
                 raise RuntimeError(
-                    "Azure Key Vault is configured, but its SDK packages are "
-                    "missing. Install azure-identity and azure-keyvault-secrets."
+                    "Azure Key Vault SDK packages are missing."
                 ) from e
 
             credential = DefaultAzureCredential()
-            client = SecretClient(vault_url=vault_url, credential=credential)
+
+            client = SecretClient(
+                vault_url=vault_url,
+                credential=credential
+            )
+
             secret_value = client.get_secret(secret_name).value
+
             if not secret_value:
-                raise RuntimeError(f"Key Vault secret '{secret_name}' has no value.")
+                raise RuntimeError(
+                    f"Key Vault secret '{secret_name}' has no value."
+                )
+
             _key_vault_cache[cache_key] = secret_value
+
         return _key_vault_cache[cache_key]
 
 
@@ -265,89 +284,67 @@ def user_by_id(user_id):
         ).fetchone()
 
 
+def user_password_hash(user_id):
+    """Retrieve the password hash of a specific account."""
+    with connect() as db:
+        user = db.execute(
+            "SELECT password_hash FROM public.users WHERE id = %s",
+            (user_id,),
+        ).fetchone()
+
+    return user["password_hash"] if user else None
+
+
+def delete_user_account(user_id, verified_password_hash):
+    """Delete an account only if its verified password hash is unchanged."""
+    if storage() != "postgresql":
+        raise RuntimeError("PostgreSQL is required for account deletion.")
+
+    with connect() as db:
+        deleted_user = db.execute(
+            "DELETE FROM public.users "
+            "WHERE id = %s AND password_hash = %s "
+            "RETURNING id",
+            (user_id, verified_password_hash),
+        ).fetchone()
+
+    return deleted_user is not None
+
+
 def journal_entries(user_id, limit=300):
-    """Return decrypted journal entries, migrating old rows to encrypted storage."""
-    with _journal_migration_lock:
-        migrate_all = user_id not in _journal_migrated_users
-        if storage() == "memory":
-            with _memory_journal_lock:
-                rows = [
-                    dict(row) for row in _memory_journal_entries
-                    if row["user_id"] == user_id
-                ]
-            rows.sort(key=lambda row: (row["created_at"], row["id"]), reverse=True)
-            if not migrate_all:
-                rows = rows[:limit]
-
-            migrated = 0
-            for row in rows:
-                stored_content = row["content"]
-                try:
-                    row["content"] = decrypt_journal(stored_content, user_id)
-                except LegacyPlaintextJournal:
-                    row["content"] = stored_content
-
-                if not is_encrypted_journal(stored_content):
-                    encrypted_content = encrypt_journal(row["content"], user_id)
-                    with _memory_journal_lock:
-                        for stored_row in _memory_journal_entries:
-                            if (
-                                stored_row["id"] == row["id"]
-                                and stored_row["user_id"] == user_id
-                                and stored_row["content"] == stored_content
-                            ):
-                                stored_row["content"] = encrypted_content
-                                migrated += 1
-                                break
-            if migrate_all:
-                _journal_migrated_users.add(user_id)
-            if migrated:
-                print(f"Migrated {migrated} legacy journal entries to encrypted storage.", flush=True)
-            return rows[:limit]
-
-        with connect() as db:
-            limit_clause = "" if migrate_all else " LIMIT %s"
-            params = (user_id,) if migrate_all else (user_id, limit)
-            rows = db.execute(
-                "SELECT id, content, created_at, updated_at"
-                " FROM public.journal_entries WHERE user_id = %s"
-                " ORDER BY created_at DESC, id DESC" + limit_clause,
-                params,
-            ).fetchall()
-            entries = []
-            migrated = 0
-            for row in rows:
-                stored_content = row["content"]
-                try:
-                    content = decrypt_journal(stored_content, user_id)
-                except LegacyPlaintextJournal:
-                    content = stored_content
-
-                if not is_encrypted_journal(stored_content):
-                    encrypted_content = encrypt_journal(content, user_id)
-                    db.execute(
-                        "UPDATE public.journal_entries SET content = %s"
-                        " WHERE id = %s AND user_id = %s",
-                        (encrypted_content, row["id"], user_id),
-                    )
-                    migrated += 1
-
-                if len(entries) < limit:
-                    entries.append({
-                        "id": row["id"],
-                        "content": content,
-                        "created_at": row["created_at"].isoformat(),
-                        "updated_at": row["updated_at"].isoformat(),
-                    })
-        if migrate_all:
-            _journal_migrated_users.add(user_id)
-        if migrated:
-            print(f"Migrated {migrated} legacy journal entries to encrypted storage.", flush=True)
-        return entries
+    """Retrieve and decrypt one account's journal entries, newest first."""
+    _read_env_file()
+    if storage() == "memory":
+        with _memory_journal_lock:
+            rows = [
+                dict(row) for row in _memory_journal_entries
+                if row["user_id"] == user_id
+            ]
+        rows.sort(key=lambda row: (row["created_at"], row["id"]), reverse=True)
+        for row in rows[:limit]:
+            row["content"] = decrypt_journal(row["content"], user_id)
+        return rows[:limit]
+    with connect() as db:
+        rows = db.execute(
+            "SELECT id, content, created_at, updated_at"
+            " FROM public.journal_entries WHERE user_id = %s"
+            " ORDER BY created_at DESC, id DESC LIMIT %s",
+            (user_id, limit),
+        ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "content": decrypt_journal(row["content"], user_id),
+            "created_at": row["created_at"].isoformat(),
+            "updated_at": row["updated_at"].isoformat(),
+        }
+        for row in rows
+    ]
 
 
 def create_journal_entry(user_id, content):
     """Encrypt and create a journal entry for one account."""
+    _read_env_file()
     encrypted_content = encrypt_journal(content, user_id)
     if storage() == "memory":
         with _memory_journal_lock:
@@ -608,3 +605,18 @@ def clear(user_id):
         return
     with connect() as db:
         db.execute("DELETE FROM readings WHERE user_id = %s", (user_id,))
+
+def clear_user_memory(user_id):
+    """Remove temporary readings and journal entries for one account."""
+
+    with _memory_lock:
+        _memory_readings[:] = [
+            reading for reading in _memory_readings
+            if reading["user_id"] != user_id
+        ]
+
+    with _memory_journal_lock:
+        _memory_journal_entries[:] = [
+            entry for entry in _memory_journal_entries
+            if entry["user_id"] != user_id
+        ]

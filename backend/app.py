@@ -3,12 +3,18 @@ import importlib
 import math
 import os
 import re
+import sys
 import threading
 import time
 from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ANALYTICS_DIR = PROJECT_ROOT / "analytics"
+sys.path.insert(0, str(ANALYTICS_DIR))
+
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from argon2.low_level import Type
@@ -29,7 +35,13 @@ def load_deepface():
     return DeepFace
 
 
-app = Flask(__name__, static_folder="static", static_url_path="")
+FRONTEND_DIR = PROJECT_ROOT / "frontend"
+
+app = Flask(
+    __name__,
+    static_folder=str(FRONTEND_DIR),
+    static_url_path=""
+)
 app.config.update(
     SECRET_KEY=database.key_vault_secret(),
     SESSION_COOKIE_NAME="moodpulse_session",
@@ -47,6 +59,14 @@ MAX_SENSOR_BATCH = 500
 SENSOR_TYPES = {"heart_rate"}
 state_lock = threading.Lock()
 model_lock = threading.Lock()
+
+# Synchronize authenticated requests during account deletion.
+user_request_locks = [threading.Lock() for _ in range(256)]
+# Account deletion rate limiting.
+DELETE_MAX_ATTEMPTS = 5
+DELETE_LOCKOUT_SECONDS = 300
+delete_failed_attempts = {}
+delete_attempts_lock = threading.Lock()
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 ALLOWED_GENDERS = {"male", "female", "rather-not-say"}
 CONSENT_NOTICE_VERSION = "2026-11-24"
@@ -109,7 +129,39 @@ def enforce_login_and_same_origin():
             return jsonify({"status": "error", "message": "Authentication required."}), 401
         return redirect("/login")
 
+    request_lock = user_request_locks[user_id % len(user_request_locks)]
+    request_lock.acquire()
+    g.user_request_lock = request_lock
+
+    try:
+        user = database.user_by_id(user_id)
+    except Exception:
+        app.logger.exception("Session account verification failed.")
+        return jsonify({
+            "status": "error",
+            "message": "Authentication is temporarily unavailable."
+        }), 503
+
+    if user is None:
+        session.clear()
+
+        if request.path.startswith("/api/"):
+            return jsonify({
+                "status": "error",
+                "message": "Account no longer exists."
+            }), 401
+
+        return redirect("/login")
+
     g.user_id = user_id
+
+
+@app.teardown_request
+def release_user_request_lock(exception=None):
+    """Release the request lock when the request finishes."""
+    request_lock = g.pop("user_request_lock", None)
+    if request_lock is not None:
+        request_lock.release()
 
 
 def warm_up():
@@ -156,7 +208,7 @@ def database_unavailable():
 @app.route("/")
 @app.route("/login")
 def login():
-    return send_file(Path(app.root_path) / "Login.html")
+    return send_file(FRONTEND_DIR / "Login.html")
 
 
 def _account_payload(user):
@@ -331,7 +383,156 @@ def auth_login():
 def auth_logout():
     session.clear()
     return jsonify({"status": "success"})
+def check_delete_rate_limit(user_id):
+    """Check whether account deletion attempts are restricted."""
+    now = time.monotonic()
 
+    with delete_attempts_lock:
+        expired = [
+            uid for uid, record in delete_failed_attempts.items()
+            if now >= record["expires_at"]
+        ]
+
+        for uid in expired:
+            delete_failed_attempts.pop(uid, None)
+
+        record = delete_failed_attempts.get(user_id)
+
+        if record and record["attempts"] >= DELETE_MAX_ATTEMPTS:
+            return max(1, math.ceil(record["expires_at"] - now))
+
+    return 0
+
+
+def record_failed_delete_attempt(user_id):
+    """Record an incorrect password attempt."""
+    now = time.monotonic()
+
+    with delete_attempts_lock:
+        record = delete_failed_attempts.get(user_id)
+
+        if record is None or now >= record["expires_at"]:
+            record = {"attempts": 0, "expires_at": now + DELETE_LOCKOUT_SECONDS}
+            delete_failed_attempts[user_id] = record
+
+        record["attempts"] += 1
+
+        if record["attempts"] >= DELETE_MAX_ATTEMPTS:
+            record["expires_at"] = now + DELETE_LOCKOUT_SECONDS
+
+
+def reset_delete_attempts(user_id):
+    """Remove the account's failed password attempt history."""
+    with delete_attempts_lock:
+        delete_failed_attempts.pop(user_id, None)
+@app.route("/api/auth/delete-account", methods=["DELETE"])
+def auth_delete_account():
+    """Verify the password and delete the authenticated account."""
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({
+            "status": "error",
+            "message": "JSON object expected."
+        }), 400
+
+    password = data.get("password")
+
+    if not isinstance(password, str) or not password:
+        return jsonify({
+            "status": "error",
+            "message": "Enter your current password."
+        }), 400
+
+    try:
+        password_bytes = password.encode("utf-8")
+    except UnicodeEncodeError:
+        return jsonify({
+            "status": "error",
+            "message": "Invalid password."
+        }), 400
+
+    if len(password_bytes) > 1024:
+        return jsonify({
+            "status": "error",
+            "message": "Invalid password."
+        }), 400
+
+    user_id = g.user_id
+
+    retry_after = check_delete_rate_limit(user_id)
+
+    if retry_after > 0:
+        return jsonify({
+            "status": "error",
+            "message": "Too many incorrect password attempts. Try again later.",
+            "retry_after": retry_after
+        }), 429, {"Retry-After": str(retry_after)}
+
+    try:
+        stored_hash = database.user_password_hash(user_id)
+
+        if stored_hash is None:
+            session.clear()
+            return jsonify({
+                "status": "error",
+                "message": "Account no longer exists."
+            }), 401
+
+        if not stored_hash.startswith("$argon2id$"):
+            return jsonify({
+                "status": "error",
+                "message": "Password reset required."
+            }), 403
+
+        if not password_hasher.verify(stored_hash, password):
+            record_failed_delete_attempt(user_id)
+
+            return jsonify({
+                "status": "error",
+                "message": "Incorrect password."
+            }), 403
+
+        reset_delete_attempts(user_id)
+
+        deleted = database.delete_user_account(
+            user_id,
+            stored_hash
+        )
+    except VerifyMismatchError:
+        record_failed_delete_attempt(user_id)
+
+        return jsonify({
+            "status": "error",
+            "message": "Incorrect password."
+        }), 403
+
+    except Exception:
+        app.logger.exception("Account deletion failed.")
+        return jsonify({
+            "status": "error",
+            "message": "Could not delete the account."
+        }), 503
+
+    if not deleted:
+        return jsonify({
+            "status": "error",
+            "message": "Account changed. Please try again."
+        }), 409
+
+
+    database.clear_user_memory(user_id)
+
+    with state_lock:
+        user_states.pop(user_id, None)
+
+    session.clear()
+
+    return jsonify({
+        "status": "success",
+        "message": "Account successfully deleted."
+    })
 
 @app.route("/api/auth/me")
 def auth_me():
@@ -412,8 +613,7 @@ def delete_journal_route(entry_id):
 
 @app.route("/dashboard")
 def index():
-    return send_file(Path(app.root_path) / "Index.html")
-
+    return send_file(FRONTEND_DIR / "Index.html")
 
 @app.route("/index.html")
 def legacy_index():
