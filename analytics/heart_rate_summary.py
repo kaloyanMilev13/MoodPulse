@@ -2,7 +2,7 @@ import calendar
 import struct
 import time
 from collections import Counter
-from datetime import timedelta
+from datetime import date, timedelta
 from itertools import groupby
 from statistics import median
 
@@ -448,3 +448,52 @@ def period_summaries(per_minute, bounds):
             summary["change"] = round(summary["median"] - previous, 1)
         result.append(summary)
     return result
+
+
+# ---------- personal baseline ----------
+#
+# The baseline is the user's usual heart rate: the median of their daily
+# medians over the 14 days before the day or week that is shown. A day only
+# counts when it has at least 60 minutes with a value, and a baseline needs
+# at least 3 such days. A day or week is compared with it only when it has
+# at least 60 minutes with a value itself. Heart rate alone cannot tell why
+# it is higher or lower (exercise, emotion, illness), so the result only says
+# "higher", "lower" or "usual".
+
+BASELINE_DAYS = 14          # days looked back for the baseline
+BASELINE_MIN_DAYS = 3       # days with enough data needed for a baseline
+BASELINE_DAY_MINUTES = 60   # minutes with a value a day needs to count
+DEVIATION_PERCENT = 10      # more than this above or below = highlighted
+
+
+def add_baselines(periods, days):
+    """Add the baseline and the difference with it to each day or week summary.
+
+    `days` are daily summaries (period_summaries) that cover at least the
+    BASELINE_DAYS before the first period.
+    """
+    for period in periods:
+        first = date.fromisoformat(period["first_day"])
+        since = local_midnight(first - timedelta(days=BASELINE_DAYS))
+        usable = [
+            day["median"] for day in days
+            if since <= day["start"] < period["start"]
+            and day["median"] is not None
+            and day["minutes_with_value"] >= BASELINE_DAY_MINUTES
+        ]
+        period["baseline_days"] = len(usable)
+        period["baseline"] = round(median(usable), 1) if len(usable) >= BASELINE_MIN_DAYS else None
+        period["difference"] = None
+        period["difference_percent"] = None
+        if period["baseline"] is None:
+            period["compared"] = "no baseline"
+        elif period["minutes_with_value"] < BASELINE_DAY_MINUTES:
+            period["compared"] = "too little data"
+        else:
+            difference = period["median"] - period["baseline"]
+            percent = difference / period["baseline"] * 100
+            period["difference"] = round(difference, 1)
+            period["difference_percent"] = round(percent, 1)
+            period["compared"] = ("higher" if percent > DEVIATION_PERCENT
+                                  else "lower" if percent < -DEVIATION_PERCENT else "usual")
+    return periods
